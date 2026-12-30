@@ -11,6 +11,7 @@ import { randomUUID } from "node:crypto";
 import { DATA_DIR, ID_PATTERN } from "../config.js";
 
 const PHOTO_LIMIT = 20 * 1024 * 1024;
+const PHOTO_COUNT_LIMIT = 12;
 const VIDEO_LIMIT = 200 * 1024 * 1024;
 const MIND_LIMIT = 80 * 1024 * 1024;
 const writeQueues = new Map();
@@ -73,6 +74,7 @@ function publicEvent(event) {
     id: event.id,
     name: event.name,
     createdAt: event.createdAt,
+    photoLimit: PHOTO_COUNT_LIMIT,
     photos: event.photos.map((photo) => ({
       id: photo.id,
       name: photo.name,
@@ -106,6 +108,41 @@ async function clearEighthWall(id) {
     recursive: true,
     force: true,
   });
+}
+
+async function clearTracking(event) {
+  event.mindFile = null;
+  event.eighthWallReady = false;
+  await clearEighthWall(event.id);
+  await rm(path.join(eventDir(event.id), "targets.mind"), { force: true });
+}
+
+async function removePhotoFiles(id, photo) {
+  await rm(path.join(eventDir(id), "photos", photo.file), { force: true });
+  await rm(path.join(eventDir(id), "eighthwall", `${photo.id}.json`), {
+    force: true,
+  });
+  await rm(path.join(eventDir(id), "eighthwall", `${photo.id}_luminance.jpg`), {
+    force: true,
+  });
+}
+
+async function sweepPhotoFiles(event) {
+  const folder = path.join(eventDir(event.id), "photos");
+  const keep = new Set(event.photos.map((photo) => photo.file));
+  let names = [];
+  try {
+    names = await readdir(folder);
+  } catch (error) {
+    if (error.code === "ENOENT") return;
+    throw error;
+  }
+
+  for (const name of names) {
+    if (!keep.has(name)) {
+      await rm(path.join(folder, name), { force: true });
+    }
+  }
 }
 
 async function saveEvent(event) {
@@ -164,6 +201,20 @@ export async function deleteEvent(id) {
   await rm(eventDir(id), { recursive: true, force: true });
 }
 
+export async function renameEvent(id, name) {
+  const trimmed = String(name || "").trim();
+  if (!trimmed) {
+    const error = new Error("Event name is required.");
+    error.status = 400;
+    throw error;
+  }
+
+  const event = await readEvent(id);
+  event.name = trimmed.slice(0, 80);
+  await saveEvent(event);
+  return publicEvent(event);
+}
+
 export async function addPhoto(id, { name, width, height, bytes, extension }) {
   if (bytes.length > PHOTO_LIMIT) {
     const error = new Error("Photograph is too large.");
@@ -172,6 +223,14 @@ export async function addPhoto(id, { name, width, height, bytes, extension }) {
   }
 
   const event = await readEvent(id);
+  if (event.photos.length >= PHOTO_COUNT_LIMIT) {
+    const error = new Error(
+      `An event can have at most ${PHOTO_COUNT_LIMIT} photographs.`,
+    );
+    error.status = 400;
+    throw error;
+  }
+
   const photo = {
     id: randomUUID(),
     name: String(name || "photo").slice(0, 120),
@@ -186,12 +245,35 @@ export async function addPhoto(id, { name, width, height, bytes, extension }) {
     throw error;
   }
 
-  await writeFile(path.join(eventDir(id), "photos", photo.file), bytes);
+  const photoPath = path.join(eventDir(id), "photos", photo.file);
+  await writeFile(photoPath, bytes);
   event.photos.push(photo);
-  event.mindFile = null;
-  event.eighthWallReady = false;
-  await clearEighthWall(id);
+  try {
+    await clearTracking(event);
+    await saveEvent(event);
+  } catch (error) {
+    await rm(photoPath, { force: true });
+    throw error;
+  }
+  await sweepPhotoFiles(event);
+  return publicEvent(event);
+}
+
+export async function deletePhoto(id, photoId) {
+  assertId(photoId);
+  const event = await readEvent(id);
+  const photo = event.photos.find((item) => item.id === photoId);
+  if (!photo) {
+    const error = new Error("Photograph not found.");
+    error.status = 404;
+    throw error;
+  }
+
+  event.photos = event.photos.filter((item) => item.id !== photoId);
+  await clearTracking(event);
   await saveEvent(event);
+  await removePhotoFiles(id, photo);
+  await sweepPhotoFiles(event);
   return publicEvent(event);
 }
 
@@ -203,6 +285,7 @@ export async function saveVideo(id, { name, width, height, bytes, extension }) {
   }
 
   const event = await readEvent(id);
+  const previousFile = event.video?.file;
   const file = `video.${extension}`;
   await writeFile(path.join(eventDir(id), file), bytes);
   event.video = {
@@ -212,6 +295,9 @@ export async function saveVideo(id, { name, width, height, bytes, extension }) {
     file,
   };
   await saveEvent(event);
+  if (previousFile && previousFile !== file) {
+    await rm(path.join(eventDir(id), previousFile), { force: true });
+  }
   return publicEvent(event);
 }
 

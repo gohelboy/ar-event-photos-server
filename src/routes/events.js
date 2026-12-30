@@ -4,8 +4,10 @@ import {
   addPhoto,
   createEvent,
   deleteEvent,
+  deletePhoto,
   getEvent,
   listEvents,
+  renameEvent,
   saveEighthWall,
   saveMind,
   saveVideo,
@@ -37,6 +39,10 @@ export function createEventsRouter() {
 
   router.get("/:eventId", async (req, res) => {
     res.json(await getEvent(req.params.eventId));
+  });
+
+  router.patch("/:eventId", express.json({ limit: 10_000 }), async (req, res) => {
+    res.json(await renameEvent(req.params.eventId, req.body?.name));
   });
 
   router.delete("/:eventId", async (req, res) => {
@@ -71,6 +77,10 @@ export function createEventsRouter() {
       );
     },
   );
+
+  router.delete("/:eventId/photos/:photoId", async (req, res) => {
+    res.json(await deletePhoto(req.params.eventId, req.params.photoId));
+  });
 
   router.post(
     "/:eventId/video",
