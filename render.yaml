@@ -1,0 +1,24 @@
+# Render sets the server up from this file: New > Blueprint, then this repository.
+services:
+  - type: web
+    name: photu-api
+    runtime: node
+    region: singapore
+    # Events live on the disk below, and the free plan cannot have one: it would
+    # lose every event each time it restarts.
+    plan: 0.5c-512mb
+    buildCommand: npm ci
+    startCommand: node src/index.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATA_DIR
+        value: /var/data/events
+      # Render asks for this one. It is the host's sign-in password.
+      - key: ADMIN_PASSWORD
+        sync: false
+    disk:
+      name: events
+      mountPath: /var/data
+      sizeGB: 5

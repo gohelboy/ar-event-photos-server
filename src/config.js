@@ -51,6 +51,17 @@ export function adminPassword() {
   return "gohel";
 }
 
+// Number of reverse proxies in front of this server. Each one appends an address
+// to X-Forwarded-For; anything beyond that count is caller-supplied.
+export function trustedProxies() {
+  const fallback = process.env.NODE_ENV === "production" ? 1 : 0;
+  const raw = String(process.env.TRUST_PROXY || "").trim();
+  if (!raw) return fallback;
+  const hops = Number(raw);
+  if (Number.isInteger(hops) && hops >= 0) return hops;
+  throw new Error("TRUST_PROXY must be a whole number of proxies.");
+}
+
 export function serverPort() {
   const port = Number(process.env.PORT || 8787);
   return Number.isInteger(port) && port > 0 ? port : 8787;

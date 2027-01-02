@@ -1,48 +1,52 @@
-import {
-  mkdir,
-  readFile,
-  readdir,
-  rename,
-  rm,
-  writeFile,
-} from "node:fs/promises";
-import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { cp, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { DATA_DIR, ID_PATTERN } from "../config.js";
+import { httpError } from "../errors.js";
+import { savePhoto, saveThumb } from "../images.js";
+import { videoExtension } from "../uploads.js";
+import { readTracking, trackingQuality, writeTracking } from "./tracking.js";
 
-const PHOTO_LIMIT = 20 * 1024 * 1024;
+export const PHOTO_LIMIT = 24 * 1024 * 1024;
+export const VIDEO_LIMIT = 200 * 1024 * 1024;
+export const TRACKING_LIMIT = 20 * 1024 * 1024;
 const PHOTO_COUNT_LIMIT = 12;
-const VIDEO_LIMIT = 200 * 1024 * 1024;
-const MIND_LIMIT = 80 * 1024 * 1024;
-const writeQueues = new Map();
+const SCHEMA = 2;
+// The guest page has a look for each of these; the client keeps the same list.
+const TYPES = [
+  "wedding", "engagement", "haldi", "sangeet", "anniversary",
+  "birthday", "baby", "graduation", "home", "memorial",
+  "diwali", "holi", "navratri", "durgapuja", "ganesh", "rakhi", "janmashtami", "sankranti",
+  "pongal", "onam", "independence", "festival",
+  "eid", "christmas", "newyear", "valentine", "easter", "halloween", "lunar",
+  "party", "trip", "sports", "business", "other",
+];
+const MEDIA_FOLDERS = ["photos", "videos", "tracking"];
+const queues = new Map();
 
 function assertId(id) {
-  if (!ID_PATTERN.test(id)) {
-    const error = new Error("Invalid id.");
-    error.status = 400;
-    throw error;
-  }
+  if (!ID_PATTERN.test(String(id || ""))) throw httpError(400, "Invalid link.");
 }
 
-function eventDir(id) {
+export function eventDir(id) {
   assertId(id);
   return path.join(DATA_DIR, id);
 }
 
-function metaFile(id) {
-  return path.join(eventDir(id), "meta.json");
+// Runs changes to one event in order, so each starts from the last saved state.
+export async function withEventLock(id, change) {
+  const previous = queues.get(id) || Promise.resolve();
+  const result = previous.then(change);
+  const settled = result.catch(() => {});
+  queues.set(id, settled);
+  try {
+    return await result;
+  } finally {
+    if (queues.get(id) === settled) queues.delete(id);
+  }
 }
 
-async function writeJson(file, value) {
-  const previous = writeQueues.get(file) || Promise.resolve();
-  let release = () => {};
-  const current = new Promise((resolve) => {
-    release = resolve;
-  });
-  const queued = previous.then(() => current);
-  writeQueues.set(file, queued);
-
-  await previous;
+export async function writeJson(file, value) {
   const temp = `${file}.${randomUUID()}.tmp`;
   try {
     await writeFile(temp, JSON.stringify(value, null, 2));
@@ -50,320 +54,342 @@ async function writeJson(file, value) {
   } catch (error) {
     await rm(temp, { force: true });
     throw error;
-  } finally {
-    release();
-    if (writeQueues.get(file) === queued) writeQueues.delete(file);
   }
 }
 
 async function readEvent(id) {
   try {
-    return JSON.parse(await readFile(metaFile(id), "utf8"));
+    return JSON.parse(await readFile(path.join(eventDir(id), "meta.json"), "utf8"));
   } catch (error) {
-    if (error.code === "ENOENT") {
-      const missing = new Error("Event not found.");
-      missing.status = 404;
-      throw missing;
-    }
+    if (error.code === "ENOENT") throw httpError(404, "Event not found.");
     throw error;
   }
 }
 
-function publicEvent(event) {
+function findPhoto(event, photoId) {
+  const photo = event.photos.find((item) => item.id === photoId);
+  if (!photo) throw httpError(404, "Photo not found.");
+  return photo;
+}
+
+const mediaUrl = (event, folder, file) => `/events/${event.id}/${folder}/${file}`;
+
+const videoView = (event) =>
+  event.video && { name: event.video.name, url: mediaUrl(event, "videos", event.video.file) };
+
+const photoView = (event, photo) => ({
+  id: photo.id,
+  name: photo.name,
+  width: photo.width,
+  height: photo.height,
+  url: mediaUrl(event, "photos", photo.file),
+  thumb: mediaUrl(event, "photos", photo.thumb),
+});
+
+function eventStatus(event) {
+  if (!event.live) return "paused";
+  if (!event.photos.length) return "needs-photos";
+  if (!event.video) return "needs-video";
+  return event.photos.every((photo) => photo.tracked) ? "ready" : "preparing";
+}
+
+// Events made before there were types have none.
+const eventType = (event) => event.type || "other";
+
+const adminView = (event) => ({
+  id: event.id,
+  name: event.name,
+  type: eventType(event),
+  message: event.message,
+  createdAt: event.createdAt,
+  live: event.live,
+  status: eventStatus(event),
+  photoLimit: PHOTO_COUNT_LIMIT,
+  video: videoView(event),
+  photos: event.photos.map((photo) => ({
+    ...photoView(event, photo),
+    tracked: photo.tracked,
+    quality: photo.quality,
+  })),
+});
+
+// Only what a guest's phone needs. The photos are in the same order as in the
+// tracking file, and ones still being prepared are left out.
+export async function getGuestEvent(id) {
+  const event = await readEvent(id);
+  const view = { id: event.id, name: event.name, type: eventType(event), message: event.message };
+  if (!event.live) return { ...view, state: "paused" };
+  if (!event.targets || !event.video) return { ...view, state: "preparing" };
   return {
-    id: event.id,
-    name: event.name,
-    createdAt: event.createdAt,
-    photoLimit: PHOTO_COUNT_LIMIT,
-    photos: event.photos.map((photo) => ({
-      id: photo.id,
-      name: photo.name,
-      width: photo.width,
-      height: photo.height,
-      url: `/events/${event.id}/photos/${photo.file}`,
-    })),
-    video: event.video
-      ? {
-          name: event.video.name,
-          width: event.video.width,
-          height: event.video.height,
-          url: `/events/${event.id}/${event.video.file}`,
-        }
-      : null,
-    ready: Boolean(event.mindFile && event.video && event.photos.length),
-    mindUrl: event.mindFile ? `/events/${event.id}/${event.mindFile}` : "",
-    eighthWallReady: Boolean(
-      event.eighthWallReady && event.video && event.photos.length,
-    ),
-    eighthWallTargets: event.eighthWallReady
-      ? event.photos.map(
-          (photo) => `/events/${event.id}/eighthwall/${photo.id}.json`,
-        )
-      : [],
+    ...view,
+    state: "ready",
+    video: videoView(event),
+    targetsUrl: mediaUrl(event, "tracking", event.targets.file),
+    photos: event.targets.photoIds.map((photoId) => photoView(event, findPhoto(event, photoId))),
   };
 }
 
-async function clearEighthWall(id) {
-  await rm(path.join(eventDir(id), "eighthwall"), {
-    recursive: true,
-    force: true,
-  });
-}
-
-async function clearTracking(event) {
-  event.mindFile = null;
-  event.eighthWallReady = false;
-  await clearEighthWall(event.id);
-  await rm(path.join(eventDir(event.id), "targets.mind"), { force: true });
-}
-
-async function removePhotoFiles(id, photo) {
-  await rm(path.join(eventDir(id), "photos", photo.file), { force: true });
-  await rm(path.join(eventDir(id), "eighthwall", `${photo.id}.json`), {
-    force: true,
-  });
-  await rm(path.join(eventDir(id), "eighthwall", `${photo.id}_luminance.jpg`), {
-    force: true,
-  });
-}
-
-async function sweepPhotoFiles(event) {
-  const folder = path.join(eventDir(event.id), "photos");
-  const keep = new Set(event.photos.map((photo) => photo.file));
-  let names = [];
+async function readdirSafe(folder) {
   try {
-    names = await readdir(folder);
+    return await readdir(folder);
   } catch (error) {
-    if (error.code === "ENOENT") return;
+    if (error.code === "ENOENT") return [];
     throw error;
   }
+}
 
-  for (const name of names) {
-    if (!keep.has(name)) {
-      await rm(path.join(folder, name), { force: true });
+// Joins the tracking of every prepared photo into the one file guests load.
+async function rebuildTargets(event) {
+  const photos = event.photos.filter((photo) => photo.tracked);
+  const photoIds = photos.map((photo) => photo.id);
+  if (event.targets && event.targets.photoIds.join() === photoIds.join()) return;
+  const replaced = event.targets?.file || null;
+  if (!photos.length) {
+    event.targets = null;
+    return;
+  }
+  const folder = path.join(eventDir(event.id), "tracking");
+  const dataList = [];
+  for (const photo of photos) {
+    dataList.push(...readTracking(await readFile(path.join(folder, `${photo.id}.mind`))));
+  }
+  const file = `${randomUUID()}.mind`;
+  await writeFile(path.join(folder, file), writeTracking(dataList));
+  // The last version stays for guests who opened the page a moment ago.
+  event.targets = { file, photoIds, previous: replaced };
+}
+
+async function removeUnusedFiles(event) {
+  const keep = {
+    photos: event.photos.flatMap((photo) => [photo.file, photo.thumb]),
+    videos: [event.video?.file],
+    tracking: [
+      ...event.photos.map((photo) => `${photo.id}.mind`),
+      event.targets?.file,
+      event.targets?.previous,
+    ],
+  };
+  for (const folder of MEDIA_FOLDERS) {
+    const used = new Set(keep[folder]);
+    for (const name of await readdirSafe(path.join(eventDir(event.id), folder))) {
+      if (!used.has(name)) {
+        await rm(path.join(eventDir(event.id), folder, name), { force: true }).catch(() => {});
+      }
     }
   }
 }
 
 async function saveEvent(event) {
-  await writeJson(metaFile(event.id), event);
-  await writeJson(
-    path.join(eventDir(event.id), "event.json"),
-    publicEvent(event),
-  );
+  event.updatedAt = new Date().toISOString();
+  await rebuildTargets(event);
+  await writeJson(path.join(eventDir(event.id), "meta.json"), event);
+  await removeUnusedFiles(event);
+  return adminView(event);
+}
+
+function changeEvent(id, change) {
+  return withEventLock(id, async () => {
+    const event = await readEvent(id);
+    await change(event);
+    return saveEvent(event);
+  });
+}
+
+function cleanName(name) {
+  const trimmed = String(name || "").trim().slice(0, 80);
+  if (!trimmed) throw httpError(400, "Give the event a name.");
+  return trimmed;
+}
+
+function cleanType(type) {
+  if (!TYPES.includes(type)) throw httpError(400, "Choose a kind of event.");
+  return type;
 }
 
 export async function listEvents() {
   await mkdir(DATA_DIR, { recursive: true });
-  const ids = await readdir(DATA_DIR);
   const events = [];
-  for (const id of ids) {
+  for (const id of await readdir(DATA_DIR)) {
+    if (!ID_PATTERN.test(id)) continue;
     try {
-      events.push(publicEvent(await readEvent(id)));
-    } catch {
-      // Skip incomplete folders.
+      events.push(adminView(await readEvent(id)));
+    } catch (error) {
+      console.warn(`Skipped event ${id}: ${error.message}`);
     }
   }
-  return events.sort((left, right) =>
-    right.createdAt.localeCompare(left.createdAt),
-  );
+  return events.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
 }
 
-export async function createEvent(name) {
-  const trimmed = String(name || "").trim();
-  if (!trimmed) {
-    const error = new Error("Event name is required.");
-    error.status = 400;
-    throw error;
+async function makeFolders(id) {
+  for (const folder of MEDIA_FOLDERS) {
+    await mkdir(path.join(eventDir(id), folder), { recursive: true });
   }
+}
 
+export async function createEvent(name, type = "other") {
   const event = {
+    version: SCHEMA,
     id: randomUUID(),
-    name: trimmed.slice(0, 80),
+    name: cleanName(name),
+    type: cleanType(type),
+    message: "",
     createdAt: new Date().toISOString(),
+    live: true,
     photos: [],
     video: null,
-    mindFile: null,
-    eighthWallReady: false,
+    targets: null,
   };
-
-  await mkdir(path.join(eventDir(event.id), "photos"), { recursive: true });
-  await saveEvent(event);
-  return publicEvent(event);
+  await makeFolders(event.id);
+  return saveEvent(event);
 }
 
 export async function getEvent(id) {
-  return publicEvent(await readEvent(id));
+  return adminView(await readEvent(id));
 }
 
-export async function deleteEvent(id) {
-  await readEvent(id);
-  await rm(eventDir(id), { recursive: true, force: true });
+export function updateEvent(id, changes) {
+  return changeEvent(id, (event) => {
+    if (changes.name !== undefined) event.name = cleanName(changes.name);
+    if (changes.type !== undefined) event.type = cleanType(changes.type);
+    if (changes.message !== undefined) event.message = String(changes.message).trim().slice(0, 200);
+    if (changes.live !== undefined) event.live = changes.live === true;
+  });
 }
 
-export async function renameEvent(id, name) {
-  const trimmed = String(name || "").trim();
-  if (!trimmed) {
-    const error = new Error("Event name is required.");
-    error.status = 400;
-    throw error;
-  }
-
-  const event = await readEvent(id);
-  event.name = trimmed.slice(0, 80);
-  await saveEvent(event);
-  return publicEvent(event);
+export function deleteEvent(id) {
+  return withEventLock(id, async () => {
+    await readEvent(id);
+    await rm(eventDir(id), { recursive: true, force: true, maxRetries: 3 });
+  });
 }
 
-export async function addPhoto(id, { name, width, height, bytes, extension }) {
-  if (bytes.length > PHOTO_LIMIT) {
-    const error = new Error("Photograph is too large.");
-    error.status = 413;
-    throw error;
-  }
-
-  const event = await readEvent(id);
-  if (event.photos.length >= PHOTO_COUNT_LIMIT) {
-    const error = new Error(
-      `An event can have at most ${PHOTO_COUNT_LIMIT} photographs.`,
-    );
-    error.status = 400;
-    throw error;
-  }
-
+export async function addPhoto(id, upload, name) {
   const photo = {
     id: randomUUID(),
-    name: String(name || "photo").slice(0, 120),
-    width: Number(width) || 0,
-    height: Number(height) || 0,
-    file: `${randomUUID()}.${extension}`,
+    name: String(name || "Photo").slice(0, 120),
+    file: `${randomUUID()}.jpg`,
+    thumb: `${randomUUID()}.webp`,
+    tracked: false,
+    quality: "",
   };
-
-  if (!photo.width || !photo.height) {
-    const error = new Error("Photograph size is required.");
-    error.status = 400;
-    throw error;
-  }
-
-  const photoPath = path.join(eventDir(id), "photos", photo.file);
-  await writeFile(photoPath, bytes);
-  event.photos.push(photo);
+  // Checked again under the lock, since uploads can overlap.
+  const assertRoom = (event) => {
+    if (event.photos.length >= PHOTO_COUNT_LIMIT) {
+      throw httpError(400, `An event can have at most ${PHOTO_COUNT_LIMIT} photos.`);
+    }
+  };
+  assertRoom(await readEvent(id));
+  const folder = path.join(eventDir(id), "photos");
+  const ready = path.join(path.dirname(upload.file), photo.file);
+  const readyThumb = path.join(path.dirname(upload.file), photo.thumb);
   try {
-    await clearTracking(event);
-    await saveEvent(event);
-  } catch (error) {
-    await rm(photoPath, { force: true });
-    throw error;
+    Object.assign(photo, await savePhoto(upload.file, ready, readyThumb));
+    return await changeEvent(id, async (event) => {
+      assertRoom(event);
+      await rename(ready, path.join(folder, photo.file));
+      await rename(readyThumb, path.join(folder, photo.thumb));
+      event.photos.push(photo);
+    });
+  } finally {
+    await rm(ready, { force: true });
+    await rm(readyThumb, { force: true });
   }
-  await sweepPhotoFiles(event);
-  return publicEvent(event);
 }
 
-export async function deletePhoto(id, photoId) {
-  assertId(photoId);
-  const event = await readEvent(id);
-  const photo = event.photos.find((item) => item.id === photoId);
-  if (!photo) {
-    const error = new Error("Photograph not found.");
-    error.status = 404;
-    throw error;
-  }
-
-  event.photos = event.photos.filter((item) => item.id !== photoId);
-  await clearTracking(event);
-  await saveEvent(event);
-  await removePhotoFiles(id, photo);
-  await sweepPhotoFiles(event);
-  return publicEvent(event);
+export function deletePhoto(id, photoId) {
+  return changeEvent(id, (event) => {
+    findPhoto(event, photoId);
+    event.photos = event.photos.filter((photo) => photo.id !== photoId);
+  });
 }
 
-export async function saveVideo(id, { name, width, height, bytes, extension }) {
-  if (bytes.length > VIDEO_LIMIT) {
-    const error = new Error("Video is too large.");
-    error.status = 413;
-    throw error;
-  }
-
-  const event = await readEvent(id);
-  const previousFile = event.video?.file;
-  const file = `video.${extension}`;
-  await writeFile(path.join(eventDir(id), file), bytes);
-  event.video = {
-    name: String(name || file).slice(0, 120),
-    width: Number(width) || 0,
-    height: Number(height) || 0,
-    file,
-  };
-  await saveEvent(event);
-  if (previousFile && previousFile !== file) {
-    await rm(path.join(eventDir(id), previousFile), { force: true });
-  }
-  return publicEvent(event);
+// A photo's picture never changes after upload, so its tracking cannot go stale.
+export async function saveTracking(id, photoId, upload) {
+  const [entry, ...extra] = readTracking(await readFile(upload.file));
+  if (extra.length) throw httpError(400, "The tracking file is invalid.");
+  return changeEvent(id, async (event) => {
+    const photo = findPhoto(event, photoId);
+    await writeFile(path.join(eventDir(id), "tracking", `${photo.id}.mind`), writeTracking([entry]));
+    photo.quality = trackingQuality(entry);
+    photo.tracked = true;
+    event.targets = null;
+  });
 }
 
-export async function saveMind(id, bytes) {
-  if (!bytes.length || bytes.length > MIND_LIMIT) {
-    const error = new Error("Tracking file is invalid.");
-    error.status = 400;
-    throw error;
-  }
-
-  const event = await readEvent(id);
-  if (!event.photos.length) {
-    const error = new Error("Add photographs before compiling.");
-    error.status = 400;
-    throw error;
-  }
-
-  await writeFile(path.join(eventDir(id), "targets.mind"), bytes);
-  event.mindFile = "targets.mind";
-  await saveEvent(event);
-  return publicEvent(event);
+export async function saveVideo(id, upload, name) {
+  const file = `${randomUUID()}.${await videoExtension(upload.file)}`;
+  return changeEvent(id, async (event) => {
+    await rename(upload.file, path.join(eventDir(id), "videos", file));
+    event.video = { name: String(name || "Video").slice(0, 120), file };
+  });
 }
 
-export async function saveEighthWall(id, targets) {
-  if (!Array.isArray(targets) || !targets.length) {
-    const error = new Error("8th Wall tracking files are invalid.");
-    error.status = 400;
-    throw error;
-  }
-
-  const event = await readEvent(id);
-  if (!event.photos.length) {
-    const error = new Error("Add photographs before compiling.");
-    error.status = 400;
-    throw error;
-  }
-
-  const folder = path.join(eventDir(id), "eighthwall");
-  await rm(folder, { recursive: true, force: true });
-  await mkdir(folder, { recursive: true });
-
-  for (const target of targets) {
-    const name = String(target?.name || "");
-    if (
-      !event.photos.some((photo) => photo.id === name) ||
-      !target?.json ||
-      !target?.luminance
-    ) {
-      const error = new Error("8th Wall tracking files are invalid.");
-      error.status = 400;
-      throw error;
+// Upgrades events made by the first version, which had no thumbnails and kept
+// its files in other places.
+export async function upgradeEvents() {
+  for (const id of await readdirSafe(DATA_DIR)) {
+    if (!ID_PATTERN.test(id)) continue;
+    try {
+      await withEventLock(id, () => upgradeEvent(id));
+    } catch (error) {
+      console.warn(`Could not upgrade event ${id}: ${error.message}`);
     }
-    const luminance = Buffer.from(String(target.luminance), "base64");
-    if (!luminance.length) {
-      const error = new Error("8th Wall tracking files are invalid.");
-      error.status = 400;
-      throw error;
+  }
+}
+
+async function upgradeEvent(id) {
+  const event = await readEvent(id);
+  if (event.version === SCHEMA) return;
+  const dir = eventDir(id);
+  await makeFolders(id);
+  await writeJson(path.join(dir, "meta.v1.json"), event);
+
+  let tracking = [];
+  if (event.mindFile) {
+    try {
+      tracking = readTracking(await readFile(path.join(dir, event.mindFile)));
+    } catch {
+      tracking = [];
     }
-    await writeFile(
-      path.join(folder, `${name}.json`),
-      JSON.stringify(target.json, null, 2),
-    );
-    await writeFile(path.join(folder, `${name}_luminance.jpg`), luminance);
+  }
+  // The old file held one entry per photo, in the same order.
+  const usable = tracking.length === event.photos.length;
+  const photos = [];
+  for (const [index, photo] of event.photos.entries()) {
+    const source = path.join(dir, "photos", photo.file);
+    const thumb = `${randomUUID()}.webp`;
+    await saveThumb(source, path.join(dir, "photos", thumb));
+    if (usable) {
+      await writeFile(path.join(dir, "tracking", `${photo.id}.mind`), writeTracking([tracking[index]]));
+    }
+    photos.push({
+      ...photo,
+      thumb,
+      tracked: usable,
+      quality: usable ? trackingQuality(tracking[index]) : "",
+    });
   }
 
-  event.eighthWallReady = true;
-  await saveEvent(event);
-  return publicEvent(event);
+  let video = null;
+  if (event.video) {
+    const file = `${randomUUID()}${path.extname(event.video.file)}`;
+    await cp(path.join(dir, event.video.file), path.join(dir, "videos", file));
+    video = { name: event.video.name, file };
+  }
+  await saveEvent({
+    version: SCHEMA,
+    id,
+    name: event.name,
+    message: "",
+    createdAt: event.createdAt,
+    live: true,
+    photos,
+    video,
+    targets: null,
+  });
+  // The originals now live in the new folders.
+  for (const name of ["event.json", "targets.mind", "video.mp4", "video.webm", "eighthwall"]) {
+    await rm(path.join(dir, name), { recursive: true, force: true });
+  }
+  console.log(`Upgraded event "${event.name}".`);
 }
